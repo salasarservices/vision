@@ -8,6 +8,9 @@ export default defineConfig({
     entrypoint,
     env: {
       ANTHROPIC_API_KEY: bindings.secret(),
+      // Saved upload batches and their scans.
+      DB: bindings.d1({ name: "vision-batches" }),
+      SCANS: bindings.r2({ name: "vision-scans" }),
       CLAUDE_MODEL: bindings.text("claude-sonnet-5-5"),
     },
   },

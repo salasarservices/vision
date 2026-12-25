@@ -1,9 +1,14 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import BatchBar from "./components/BatchBar";
 import ReviewScreen from "./components/ReviewScreen";
+import SavedBatches from "./components/SavedBatches";
+import { batchName, createBatch, openBatch, updateBatch } from "./lib/api";
+import { batchSaver, type BatchSaver, type SaveState } from "./lib/saver";
 import { sortRecords, type SortOrder } from "./lib/sort";
-import { FIELD_DEFINITIONS, type BatchResult, type UploadedDocument } from "./types";
+import { FIELD_DEFINITIONS, type BatchResult, type BatchSession, type Turn, type UploadedDocument } from "./types";
 import { buildXlsx } from "./lib/excel";
-import { makeField, normalizeAnimal } from "./lib/qc";
+import { addTurn, isImage, rotateImage } from "./lib/rotate";
+import { makeField, normalizeAnimal, TAG_WARNING, tagWarningOpen } from "./lib/qc";
 
 const demoAnimal = normalizeAnimal({
   tag_number: makeField("000000000000", 0.97, ["demo-scan.jpg"]),
@@ -25,9 +30,27 @@ const demoAnimal = normalizeAnimal({
 
 const EXTRACTION_CHUNK_SIZE = 5;
 const COMPLETION_PAUSE_MS = 1400; // long enough to see the completion animation
+const CHECK_SIDE_PX = 1200; // a smaller copy is enough to tell which way up a page is
 
-function ProgressCard({ done, total, files }: { done: number; total: number; files: number }) {
-  const complete = done === total;
+type Progress = { done: number; total: number; checking?: boolean };
+
+// Asks which way the page needs turning. If that fails, the scan is read as it is.
+async function findTurn(file: File): Promise<Turn> {
+  try {
+    const form = new FormData();
+    form.append("file", await rotateImage(file, 0, CHECK_SIDE_PX), file.name);
+    const response = await fetch("/api/orientation", { method: "POST", body: form });
+    if (!response.ok) return 0;
+    const { rotate_clockwise: turn } = await response.json() as { rotate_clockwise?: number };
+    return turn === 90 || turn === 180 || turn === 270 ? turn : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function ProgressCard({ done, total, checking, files }: Progress & { files: number }) {
+  const complete = !checking && done === total;
+  const step = checking ? `Checking page direction, ${done} of ${total} done` : `Reading group ${done + 1} of ${total}`;
   return (
     <div className={`card progress ${complete ? "complete" : ""}`}>
       {complete && (
@@ -36,7 +59,7 @@ function ProgressCard({ done, total, files }: { done: number; total: number; fil
           <path d="M15 27l8 8 15-17" />
         </svg>
       )}
-      <strong role="status">{complete ? `All ${files} file${files === 1 ? "" : "s"} read` : `Reading group ${done + 1} of ${total}`}</strong>
+      <strong role="status">{complete ? `All ${files} file${files === 1 ? "" : "s"} read` : step}</strong>
       <div className="progress-bar" role="progressbar" aria-label="Upload batch progress" aria-valuemin={0} aria-valuemax={total} aria-valuenow={done}>
         <i style={{ width: `${(done / total) * 100}%` }} />
         {!complete && <b style={{ width: `${100 / total}%` }} />}
@@ -49,9 +72,17 @@ function ProgressCard({ done, total, files }: { done: number; total: number; fil
 function App() {
   const [documents, setDocuments] = useState<UploadedDocument[]>([]);
   const [batch, setBatch] = useState<BatchResult | null>(null);
-  const [view, setView] = useState<"upload" | "review">("upload");
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [view, setView] = useState<"upload" | "review" | "saved">("upload");
+  // Scans of the batch on screen; separate from the ones waiting to be uploaded.
+  const [reviewDocuments, setReviewDocuments] = useState<UploadedDocument[]>([]);
+  const [title, setTitle] = useState("");
+  const [editable, setEditable] = useState(true);
+  const [saveState, setSaveState] = useState<SaveState>("unsaved");
+  const [saveError, setSaveError] = useState("");
+  const saver = useRef<BatchSaver | null>(null); // saves the batch on screen; none for the demo
+  const [progress, setProgress] = useState<Progress | null>(null);
   const processing = progress !== null;
+  const [turning, setTurning] = useState(false);
   const [sort, setSort] = useState<SortOrder>("upload");
   const [message, setMessage] = useState("");
 
@@ -59,10 +90,106 @@ function App() {
     if (!files) return;
     const next = Array.from(files)
       .filter((file) => file.type.startsWith("image/") || file.name.toLowerCase().endsWith(".pdf"))
-      .map((file) => ({ id: crypto.randomUUID(), file, previewUrl: URL.createObjectURL(file) }));
+      .map((file) => ({ id: crypto.randomUUID(), file, original: file, previewUrl: URL.createObjectURL(file) }));
     setDocuments((current) => [...current, ...next]);
     setMessage(next.length < files.length ? "Only JPG, PNG and PDF files were added." : "");
   }
+
+  // Redraws one scan in the given direction and puts it in place of the old copy.
+  async function turnDocument(doc: UploadedDocument, turn: Turn): Promise<UploadedDocument> {
+    const file = await rotateImage(doc.original, turn);
+    const next = { ...doc, file, turn, previewUrl: URL.createObjectURL(file) };
+    setDocuments((items) => items.map((item) => (item.id === doc.id ? next : item)));
+    URL.revokeObjectURL(doc.previewUrl);
+    return next;
+  }
+
+  async function turnByHand(doc: UploadedDocument, by: 90 | -90) {
+    setTurning(true);
+    try {
+      await turnDocument(doc, addTurn(doc.turn ?? 0, by));
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not turn the scan.");
+    } finally {
+      setTurning(false);
+    }
+  }
+
+  // Scans turned by hand keep that direction; the rest are checked first.
+  async function makeUpright(): Promise<UploadedDocument[]> {
+    const ready: UploadedDocument[] = [];
+    for (let index = 0; index < documents.length; index += EXTRACTION_CHUNK_SIZE) {
+      setProgress({ done: index, total: documents.length, checking: true });
+      const group = documents.slice(index, index + EXTRACTION_CHUNK_SIZE);
+      ready.push(...await Promise.all(group.map(async (doc) => (
+        isImage(doc.original) ? turnDocument(doc, doc.turn ?? await findTurn(doc.original)) : doc
+      ))));
+    }
+    return ready;
+  }
+
+  // Starts keeping a batch saved. The one it replaces sends nothing more.
+  function follow(next: BatchResult, session: BatchSession | null, scans: UploadedDocument[] = []) {
+    saver.current?.close();
+    saver.current = batchSaver({
+      batch: next,
+      session,
+      create: (data) => createBatch(data, scans),
+      update: updateBatch,
+      onState: (state, error = "") => { setSaveState(state); setSaveError(error); },
+      onCreated: (created) => {
+        setTitle(batchName(created));
+        // Saved scans belong to this batch now, so the next upload starts empty.
+        setDocuments([]);
+      },
+    });
+    return saver.current;
+  }
+
+  function flush() {
+    saver.current?.flush();
+  }
+
+  function changeBatch(next: BatchResult) {
+    setBatch(next);
+    saver.current?.change(next);
+  }
+
+  // Before another batch takes this one's place: save it, or ask whether to lose what is not saved.
+  async function canLeaveBatch() {
+    if (!saver.current || await saver.current.flush()) return true;
+    if (window.confirm("The latest changes to this batch could not be saved. Discard them?")) return true;
+    setView("review");
+    return false;
+  }
+
+  async function openSaved(id: string) {
+    if (!await canLeaveBatch()) return;
+    const saved = await openBatch(id);
+    follow(saved.batch, saved.session);
+    setTitle(batchName(saved.session));
+    setBatch(saved.batch);
+    setReviewDocuments(saved.documents);
+    setEditable(false);
+    setSaveState("saved");
+    setView("review");
+  }
+
+  function forgetBatch(id: string) {
+    if (saver.current?.id !== id) return;
+    saver.current.close();
+    saver.current = null;
+    setSaveState("unsaved");
+    setBatch(null);
+  }
+
+  // Warns before closing the page while something is still unsaved.
+  useEffect(() => {
+    if (saveState !== "saving" && saveState !== "failed") return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [saveState]);
 
   async function processDocuments() {
     if (!documents.length) {
@@ -71,9 +198,11 @@ function App() {
     }
     setMessage("");
     try {
+      if (!await canLeaveBatch()) return;
+      const ready = await makeUpright();
       const chunks: UploadedDocument[][] = [];
-      for (let index = 0; index < documents.length; index += EXTRACTION_CHUNK_SIZE) {
-        chunks.push(documents.slice(index, index + EXTRACTION_CHUNK_SIZE));
+      for (let index = 0; index < ready.length; index += EXTRACTION_CHUNK_SIZE) {
+        chunks.push(ready.slice(index, index + EXTRACTION_CHUNK_SIZE));
       }
       const results: BatchResult[] = [];
       setProgress({ done: 0, total: chunks.length });
@@ -87,13 +216,18 @@ function App() {
         setProgress({ done: index + 1, total: chunks.length });
       }
       await new Promise((resolve) => setTimeout(resolve, COMPLETION_PAUSE_MS));
-      const sourceFiles = documents.map((doc) => doc.file.name);
+      const sourceFiles = ready.map((doc) => doc.file.name);
       // The Worker numbers records from 1 in every chunk, so renumber across the whole batch.
       const animals = results
         .flatMap((result) => result.animals)
         .map((animal, index) => normalizeAnimal({ ...animal, id: `animal-${index + 1}` }, index, sourceFiles));
       const models = [...new Set(results.map((result) => result.model).filter(Boolean))];
-      setBatch({ animals, model: models.join(", ") || undefined, processed_at: new Date().toISOString() });
+      const result = { animals, model: models.join(", ") || undefined, processed_at: new Date().toISOString() };
+      setTitle("New batch");
+      await follow(result, null, ready).flush();
+      setBatch(result);
+      setReviewDocuments(ready);
+      setEditable(true);
       setView("review");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Extraction failed.");
@@ -102,7 +236,14 @@ function App() {
     }
   }
 
-  function loadDemo() {
+  async function loadDemo() {
+    if (!await canLeaveBatch()) return;
+    saver.current?.close();
+    saver.current = null;
+    setTitle("Reviewer demo");
+    setSaveState("unsaved");
+    setReviewDocuments([]);
+    setEditable(true);
     setBatch({ animals: [demoAnimal], model: "reviewer-ui-demo", processed_at: new Date().toISOString() });
     setView("review");
     setMessage("");
@@ -139,13 +280,26 @@ function App() {
       animal.tag_number.value,
       ...FIELD_DEFINITIONS.map((definition) => animal.fields[definition.key].value),
       animal.qc_status,
-      [...animal.discrepancies, ...(animal.queries ?? [])].join("; "),
+      [...(tagWarningOpen(animal) ? [TAG_WARNING] : []), ...animal.discrepancies, ...(animal.queries ?? [])].join("; "),
     ]);
     const type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
     download(new Blob([buildXlsx([header, ...rows])], { type }), "livestock-insurance-qc.xlsx");
   }
 
   const reviewing = view === "review" && batch !== null && !processing;
+
+  // Turning a scan under review changes only what is on screen.
+  async function turnReviewed(doc: UploadedDocument, by: 90 | -90) {
+    setTurning(true);
+    try {
+      const turn = addTurn(doc.turn ?? 0, by);
+      const file = await rotateImage(doc.original, turn);
+      const next = { ...doc, file, turn, previewUrl: URL.createObjectURL(file) };
+      setReviewDocuments((items) => items.map((item) => (item.id === doc.id ? next : item)));
+    } finally {
+      setTurning(false);
+    }
+  }
 
   return (
     <div className="app">
@@ -154,7 +308,8 @@ function App() {
         <h1>vision <span>· Cattle insurance QC</span></h1>
         <div className="topbar-actions">
           <button onClick={loadDemo} disabled={processing}>Load reviewer demo</button>
-          {reviewing && <button onClick={() => setView("upload")}>New upload batch</button>}
+          {view !== "upload" && !processing && <button onClick={() => { flush(); setView("upload"); }}>New upload batch</button>}
+          {view !== "saved" && !processing && <button onClick={async () => { await saver.current?.flush(); setView("saved"); }}>Saved batches</button>}
           {!reviewing && !processing && batch && <button onClick={() => setView("review")}>Back to review</button>}
           <button onClick={exportJson} disabled={!batch || processing}>Export JSON</button>
           <button className="primary" onClick={exportExcel} disabled={!batch || processing}>Export Excel</button>
@@ -162,12 +317,18 @@ function App() {
       </header>
 
       <main>
-        {reviewing ? (
-          <ReviewScreen key={batch.processed_at} batch={batch} documents={documents} onChange={setBatch} sort={sort} onSort={setSort} />
+        {view === "saved" && !processing ? (
+          <SavedBatches onOpen={openSaved} onDeleted={forgetBatch} />
+        ) : reviewing ? (
+          <div className="review-wrap">
+            <BatchBar title={title} animals={batch.animals} saveState={saveState} saveError={saveError} onRetry={flush}
+              editable={editable} onEditable={(next) => { if (!next) flush(); setEditable(next); }} />
+            <ReviewScreen key={batch.processed_at} batch={batch} documents={reviewDocuments} onChange={changeBatch} sort={sort} onSort={setSort} onTurn={turnReviewed} turning={turning} editable={editable} />
+          </div>
         ) : (
           <div className="upload">
             <h2>Upload batch</h2>
-            {progress ? <ProgressCard done={progress.done} total={progress.total} files={documents.length} /> : <>
+            {progress ? <ProgressCard {...progress} files={documents.length} /> : <>
             <label
               className="dropzone"
               onDragOver={(event) => event.preventDefault()}
@@ -181,14 +342,19 @@ function App() {
               {documents.length === 0 && <p>No files yet. Add scans to start.</p>}
               {documents.map((doc) => (
                 <div className="file-row" key={doc.id}>
+                  {isImage(doc.file) && <img src={doc.previewUrl} alt="" />}
                   <span>{doc.file.name}</span>
+                  {isImage(doc.file) && <>
+                    <button onClick={() => turnByHand(doc, -90)} disabled={turning} aria-label={`Turn ${doc.file.name} left`} title="Turn left">↺</button>
+                    <button onClick={() => turnByHand(doc, 90)} disabled={turning} aria-label={`Turn ${doc.file.name} right`} title="Turn right">↻</button>
+                  </>}
                   <button onClick={() => removeDocument(doc.id)} aria-label={`Remove ${doc.file.name}`}>×</button>
                 </div>
               ))}
             </div>
-            {batch && <p className="hint">Extracting again replaces the current review. Export it first.</p>}
+            {saveState === "failed" && <p className="hint">The batch on screen is not saved. Go back and try again before extracting more.</p>}
             {message && <p className="notice" role="status">{message}</p>}
-            <button className="primary wide" onClick={processDocuments} disabled={documents.length === 0}>
+            <button className="primary wide" onClick={processDocuments} disabled={documents.length === 0 || turning}>
               Extract and review
             </button>
             </>}

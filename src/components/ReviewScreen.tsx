@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { FIELD_DEFINITIONS, type AnimalRecord, type BatchResult, type ExtractedField, type FieldKey, type UploadedDocument } from "../types";
 import {
-  confidencePercent, confirmValue, editField, fieldNeedsReview, isStandardTag, isUnreadableTag, NOT_WRITTEN, reviewProgress, reviseRecord, tagNeedsCheck,
+  confidencePercent, confirmValue, editField, fieldNeedsReview, isStandardTag, isUnreadableTag, markUnreadable, NOT_WRITTEN, reviewProgress, reviseRecord, TAG_WARNING, tagCheckFails, tagIsFlagged,
 } from "../lib/qc";
 import { SORT_LABELS, sortRecords, type SortOrder } from "../lib/sort";
 
@@ -29,12 +29,13 @@ const groupTag = (value: string) => (/^\d+$/.test(digitsOnly(value)) ? digitsOnl
 
 function reasonFor(key: ReviewableFieldKey, field: ExtractedField): string {
   if (key === "tag_number") {
-    if (isUnreadableTag(field.value)) return "Type the full tag number from the scan.";
+    if (isUnreadableTag(field.value)) return "Type the full tag number from the scan, or mark it unreadable.";
     if (!isStandardTag(field.value)) {
       const tag = digitsOnly(field.value);
       const found = /^\d+$/.test(tag) ? `This tag has ${tag.length} digits, not 12.` : "This tag is not 12 digits.";
       return `${found} Check it against the scan.`;
     }
+    if (tagCheckFails(field.value)) return `${TAG_WARNING} Compare each digit with the scan.`;
   }
   return field.note || "Check this value against the scan.";
 }
@@ -45,9 +46,12 @@ type Props = {
   batch: BatchResult;
   documents: UploadedDocument[];
   onChange: (batch: BatchResult) => void;
+  onTurn: (doc: UploadedDocument, by: 90 | -90) => void;
+  turning: boolean;
+  editable: boolean;
 };
 
-export default function ReviewScreen({ batch, documents, onChange, sort, onSort }: Props) {
+export default function ReviewScreen({ batch, documents, onChange, sort, onSort, onTurn, turning, editable }: Props) {
   // Selection follows the record, not its position, so sorting and edits never switch records.
   const [selectedId, setSelectedId] = useState(() => sortRecords(batch.animals, sort)[0]?.id);
   const [filter, setFilter] = useState<StatusFilter>("All");
@@ -84,7 +88,7 @@ export default function ReviewScreen({ batch, documents, onChange, sort, onSort 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (!record) return;
-      if (event.ctrlKey && event.key === "Enter") {
+      if (editable && event.ctrlKey && event.key === "Enter") {
         event.preventDefault();
         approve();
       } else if (event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
@@ -142,7 +146,7 @@ export default function ReviewScreen({ batch, documents, onChange, sort, onSort 
 
   const fieldFor = (key: ReviewableFieldKey) => (key === "tag_number" ? record.tag_number : record.fields[key]);
   const isFlagged = (key: ReviewableFieldKey) =>
-    key === "tag_number" ? tagNeedsCheck(record) : fieldNeedsReview(record.fields[key], key);
+    key === "tag_number" ? tagIsFlagged(record) : fieldNeedsReview(record.fields[key], key);
   const flagged = GROUPS.flatMap((group) => group.keys).filter(isFlagged);
   const { open, done } = reviewProgress(record);
   const approved = batch.animals.filter((animal) => animal.approved_at).length;
@@ -195,6 +199,11 @@ export default function ReviewScreen({ batch, documents, onChange, sort, onSort 
             ))}
           </div>
           {doc && !isPdf && <>
+            {/* Saved scans are only held on the server, so they cannot be redrawn here. */}
+            {doc.original.size > 0 && <>
+              <button onClick={() => onTurn(doc, -90)} disabled={turning} aria-label="Turn scan left" title="Turn left">↺</button>
+              <button onClick={() => onTurn(doc, 90)} disabled={turning} aria-label="Turn scan right" title="Turn right">↻</button>
+            </>}
             <button onClick={() => setZoom((value) => Math.max(50, value - 25))} aria-label="Zoom out">−</button>
             <span className="zoom">{zoom}%</span>
             <button onClick={() => setZoom((value) => Math.min(300, value + 25))} aria-label="Zoom in">+</button>
@@ -239,7 +248,7 @@ export default function ReviewScreen({ batch, documents, onChange, sort, onSort 
               {record.queries?.map((query, position) => (
                 <li key={`query-${position}`}>
                   <b>Your query:</b> {query}{" "}
-                  <button className="link" onClick={() => update(reviseRecord(record, { queries: record.queries!.filter((_, item) => item !== position) }))}>Remove</button>
+                  {editable && <button className="link" onClick={() => update(reviseRecord(record, { queries: record.queries!.filter((_, item) => item !== position) }))}>Remove</button>}
                 </li>
               ))}
               <li>Compare the tag number with the scan, digit by digit.</li>
@@ -260,16 +269,18 @@ export default function ReviewScreen({ batch, documents, onChange, sort, onSort 
                         <label htmlFor={key}>{labelFor(key)}</label>
                         {needsCheck && <span className="chip Query">Check</span>}
                         {!needsCheck && field.confirmed_at && <span className="chip Clear">Confirmed</span>}
+                        {editable && !field.flags.includes("unreadable") && <button className="mark" onClick={() => changeField(key, markUnreadable)} title="The page cannot be made out">Unreadable</button>}
                       </div>
                       <div className="field-row">
                         <input
                           id={key}
+                          readOnly={!editable}
                           value={field.value === NOT_WRITTEN ? "" : field.value}
                           placeholder={NOT_WRITTEN}
                           onChange={(event) => changeField(key, (current) => editField(current, event.target.value))}
-                          onKeyDown={(event) => { if (event.key === "Enter" && !event.ctrlKey && needsCheck && !unreadable) changeField(key, confirmValue); }}
+                          onKeyDown={(event) => { if (editable && event.key === "Enter" && !event.ctrlKey && needsCheck && !unreadable) changeField(key, confirmValue); }}
                         />
-                        {needsCheck && !unreadable && <button onClick={() => changeField(key, confirmValue)}>Confirm</button>}
+                        {editable && needsCheck && !unreadable && <button onClick={() => changeField(key, confirmValue)}>Confirm</button>}
                       </div>
                     </div>
                   );
@@ -287,11 +298,11 @@ export default function ReviewScreen({ batch, documents, onChange, sort, onSort 
           </form>
         )}
         {hint && <p className="hint" role="status">{hint}</p>}
-        <p className="keys"><kbd>Enter</kbd> confirm · <kbd>Ctrl Enter</kbd> approve · <kbd>Alt ↑ ↓</kbd> move</p>
-        <div className="actions">
+        {editable && <p className="keys"><kbd>Enter</kbd> confirm · <kbd>Ctrl Enter</kbd> approve · <kbd>Alt ↑ ↓</kbd> move</p>}
+        {editable && <div className="actions">
           <button onClick={() => setQueryText("")}>Raise query</button>
           <button className="primary" onClick={approve}>{record.approved_at ? "Approved ✓ · next" : "Approve and next"}</button>
-        </div>
+        </div>}
       </section>
     </div>
   );
