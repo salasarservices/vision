@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import BatchBar, { type SaveState } from "./components/BatchBar";
+import BatchBar from "./components/BatchBar";
 import ReviewScreen from "./components/ReviewScreen";
 import SavedBatches from "./components/SavedBatches";
 import { batchName, createBatch, openBatch, updateBatch } from "./lib/api";
+import { batchSaver, type BatchSaver, type SaveState } from "./lib/saver";
 import { sortRecords, type SortOrder } from "./lib/sort";
 import { FIELD_DEFINITIONS, type BatchResult, type BatchSession, type Turn, type UploadedDocument } from "./types";
 import { buildXlsx } from "./lib/excel";
@@ -29,7 +30,6 @@ const demoAnimal = normalizeAnimal({
 
 const EXTRACTION_CHUNK_SIZE = 5;
 const COMPLETION_PAUSE_MS = 1400; // long enough to see the completion animation
-const SAVE_DELAY_MS = 600; // waits for typing to pause before saving
 const CHECK_SIDE_PX = 1200; // a smaller copy is enough to tell which way up a page is
 
 type Progress = { done: number; total: number; checking?: boolean };
@@ -79,10 +79,7 @@ function App() {
   const [editable, setEditable] = useState(true);
   const [saveState, setSaveState] = useState<SaveState>("unsaved");
   const [saveError, setSaveError] = useState("");
-  const session = useRef<BatchSession | null>(null);
-  const pending = useRef<BatchResult | null>(null); // changes not yet sent
-  const timer = useRef(0);
-  const queue = useRef(Promise.resolve()); // saves go one at a time, in order
+  const saver = useRef<BatchSaver | null>(null); // saves the batch on screen; none for the demo
   const [progress, setProgress] = useState<Progress | null>(null);
   const processing = progress !== null;
   const [turning, setTurning] = useState(false);
@@ -131,63 +128,45 @@ function App() {
     return ready;
   }
 
-  // Sends whatever has changed, after any save already on its way.
-  function flush() {
-    window.clearTimeout(timer.current);
-    const target = session.current;
-    const data = pending.current;
-    if (!target || !data) return queue.current;
-    pending.current = null;
-    queue.current = queue.current.then(async () => {
-      try {
-        target.revision = (await updateBatch(target, data)).revision;
-        if (session.current === target && !pending.current) setSaveState("saved");
-      } catch (error) {
-        if (session.current !== target) return;
-        setSaveState("failed");
-        setSaveError(error instanceof Error ? error.message : "Save failed.");
-      }
+  // Starts keeping a batch saved. The one it replaces sends nothing more.
+  function follow(next: BatchResult, session: BatchSession | null, scans: UploadedDocument[] = []) {
+    saver.current?.close();
+    saver.current = batchSaver({
+      batch: next,
+      session,
+      create: (data) => createBatch(data, scans),
+      update: updateBatch,
+      onState: (state, error = "") => { setSaveState(state); setSaveError(error); },
+      onCreated: (created) => {
+        setTitle(batchName(created));
+        // Saved scans belong to this batch now, so the next upload starts empty.
+        setDocuments([]);
+      },
     });
-    return queue.current;
+    return saver.current;
+  }
+
+  function flush() {
+    saver.current?.flush();
   }
 
   function changeBatch(next: BatchResult) {
     setBatch(next);
-    if (!session.current) return;
-    pending.current = next;
-    setSaveState("saving");
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(flush, SAVE_DELAY_MS);
+    saver.current?.change(next);
   }
 
-  async function saveNewBatch(next: BatchResult, scans: UploadedDocument[]) {
-    session.current = null;
-    pending.current = null;
-    setTitle("New batch");
-    setSaveState("saving");
-    try {
-      const created = await createBatch(next, scans);
-      session.current = created;
-      setTitle(batchName(created));
-      setSaveState("saved");
-      // Saved scans belong to this batch now, so the next upload starts empty.
-      setDocuments([]);
-    } catch (error) {
-      setSaveState("failed");
-      setSaveError(error instanceof Error ? error.message : "Save failed.");
-    }
-  }
-
-  function retrySave() {
-    if (!batch) return;
-    if (session.current) changeBatch(batch);
-    else saveNewBatch(batch, reviewDocuments);
+  // Before another batch takes this one's place: save it, or ask whether to lose what is not saved.
+  async function canLeaveBatch() {
+    if (!saver.current || await saver.current.flush()) return true;
+    if (window.confirm("The latest changes to this batch could not be saved. Discard them?")) return true;
+    setView("review");
+    return false;
   }
 
   async function openSaved(id: string) {
-    await flush();
+    if (!await canLeaveBatch()) return;
     const saved = await openBatch(id);
-    session.current = saved.session;
+    follow(saved.batch, saved.session);
     setTitle(batchName(saved.session));
     setBatch(saved.batch);
     setReviewDocuments(saved.documents);
@@ -197,9 +176,10 @@ function App() {
   }
 
   function forgetBatch(id: string) {
-    if (session.current?.id !== id) return;
-    session.current = null;
-    pending.current = null;
+    if (saver.current?.id !== id) return;
+    saver.current.close();
+    saver.current = null;
+    setSaveState("unsaved");
     setBatch(null);
   }
 
@@ -218,7 +198,7 @@ function App() {
     }
     setMessage("");
     try {
-      await flush();
+      if (!await canLeaveBatch()) return;
       const ready = await makeUpright();
       const chunks: UploadedDocument[][] = [];
       for (let index = 0; index < ready.length; index += EXTRACTION_CHUNK_SIZE) {
@@ -243,7 +223,8 @@ function App() {
         .map((animal, index) => normalizeAnimal({ ...animal, id: `animal-${index + 1}` }, index, sourceFiles));
       const models = [...new Set(results.map((result) => result.model).filter(Boolean))];
       const result = { animals, model: models.join(", ") || undefined, processed_at: new Date().toISOString() };
-      await saveNewBatch(result, ready);
+      setTitle("New batch");
+      await follow(result, null, ready).flush();
       setBatch(result);
       setReviewDocuments(ready);
       setEditable(true);
@@ -256,8 +237,9 @@ function App() {
   }
 
   async function loadDemo() {
-    await flush();
-    session.current = null;
+    if (!await canLeaveBatch()) return;
+    saver.current?.close();
+    saver.current = null;
     setTitle("Reviewer demo");
     setSaveState("unsaved");
     setReviewDocuments([]);
@@ -327,7 +309,7 @@ function App() {
         <div className="topbar-actions">
           <button onClick={loadDemo} disabled={processing}>Load reviewer demo</button>
           {view !== "upload" && !processing && <button onClick={() => { flush(); setView("upload"); }}>New upload batch</button>}
-          {view !== "saved" && !processing && <button onClick={async () => { await flush(); setView("saved"); }}>Saved batches</button>}
+          {view !== "saved" && !processing && <button onClick={async () => { await saver.current?.flush(); setView("saved"); }}>Saved batches</button>}
           {!reviewing && !processing && batch && <button onClick={() => setView("review")}>Back to review</button>}
           <button onClick={exportJson} disabled={!batch || processing}>Export JSON</button>
           <button className="primary" onClick={exportExcel} disabled={!batch || processing}>Export Excel</button>
@@ -339,7 +321,7 @@ function App() {
           <SavedBatches onOpen={openSaved} onDeleted={forgetBatch} />
         ) : reviewing ? (
           <div className="review-wrap">
-            <BatchBar title={title} animals={batch.animals} saveState={saveState} saveError={saveError} onRetry={retrySave}
+            <BatchBar title={title} animals={batch.animals} saveState={saveState} saveError={saveError} onRetry={flush}
               editable={editable} onEditable={(next) => { if (!next) flush(); setEditable(next); }} />
             <ReviewScreen key={batch.processed_at} batch={batch} documents={reviewDocuments} onChange={changeBatch} sort={sort} onSort={setSort} onTurn={turnReviewed} turning={turning} editable={editable} />
           </div>

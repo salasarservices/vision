@@ -1,7 +1,6 @@
 import { scoreBatch } from "../lib/accuracy";
+import type { SaveState } from "../lib/saver";
 import type { AnimalRecord } from "../types";
-
-export type SaveState = "saving" | "saved" | "failed" | "unsaved";
 
 type Props = {
   title: string;
