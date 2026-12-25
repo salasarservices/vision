@@ -1,8 +1,9 @@
 import type { AnimalRecord, ExtractedField, FieldKey } from "../types";
 import type { ExportedHandler } from "@cloudflare/workers-types";
 import { makeField, normalizeAnimal } from "../lib/qc";
+import { batches, type StorageEnv } from "./batches";
 
-type Env = {
+type Env = StorageEnv & {
   ASSETS: { fetch(request: Request): Promise<Response> };
   ANTHROPIC_API_KEY?: string;
   CLAUDE_MODEL?: string;
@@ -89,6 +90,52 @@ The uploaded files are: ${fileNames}
 `;
 }
 
+async function askClaude(env: Env, content: Array<Record<string, unknown>>, schema: object, maxTokens: number): Promise<{ text: string; error?: string }> {
+  const response = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": env.ANTHROPIC_API_KEY!,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: env.CLAUDE_MODEL || "claude-sonnet-5-5",
+      max_tokens: maxTokens,
+      messages: [{ role: "user", content }],
+      output_config: { format: { type: "json_schema", schema } },
+    }),
+  });
+  const body = await response.json() as { content?: Array<{ type: string; text?: string }>; error?: { message?: string } };
+  if (!response.ok) return { text: "", error: body.error?.message || "Extraction failed." };
+  return { text: body.content?.find((block) => block.type === "text")?.text || "{}" };
+}
+
+const ORIENTATION_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["rotate_clockwise"],
+  properties: { rotate_clockwise: { type: "integer", enum: [0, 90, 180, 270] } },
+} as const;
+
+const ORIENTATION_PROMPT = `This is a photo of a handwritten diary page or a printed form. How many degrees clockwise must the photo be turned so that the main writing reads upright, left to right? Judge by the page that fills most of the photo, not by neighbouring pages or papers underneath. Answer 0 if it is already upright.`;
+
+// Which way a single scan needs turning, asked before the fields are read.
+async function orientation(request: Request, env: Env): Promise<Response> {
+  if (!env.ANTHROPIC_API_KEY) {
+    return Response.json({ error: "ANTHROPIC_API_KEY is not configured on this Worker." }, { status: 503 });
+  }
+  const file = (await request.formData()).get("file");
+  if (!(file instanceof File)) return Response.json({ error: "Upload one image." }, { status: 400 });
+  const data = base64(new Uint8Array(await file.arrayBuffer()));
+  const content = [
+    { type: "image", source: { type: "base64", media_type: file.type || "image/jpeg", data } },
+    { type: "text", text: ORIENTATION_PROMPT },
+  ];
+  const { text, error } = await askClaude(env, content, ORIENTATION_SCHEMA, 2000);
+  if (error) return Response.json({ error }, { status: 502 });
+  return Response.json(JSON.parse(text));
+}
+
 async function extract(request: Request, env: Env): Promise<Response> {
   if (!env.ANTHROPIC_API_KEY) {
     return Response.json({ error: "ANTHROPIC_API_KEY is not configured on this Worker." }, { status: 503 });
@@ -109,23 +156,8 @@ async function extract(request: Request, env: Env): Promise<Response> {
   }
   content.push({ type: "text", text: extractionPrompt(files.map((file) => file.name).join(", ")) });
 
-  const response = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": env.ANTHROPIC_API_KEY,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({
-      model: env.CLAUDE_MODEL || "claude-sonnet-5-5",
-      max_tokens: 12000,
-      messages: [{ role: "user", content }],
-      output_config: { format: { type: "json_schema", schema: EXTRACTION_SCHEMA } },
-    }),
-  });
-  const responseBody = await response.json() as { content?: Array<{ type: string; text?: string }>; error?: { message?: string } };
-  if (!response.ok) return Response.json({ error: responseBody.error?.message || "Extraction failed." }, { status: 502 });
-  const text = responseBody.content?.find((block) => block.type === "text")?.text || "{}";
+  const { text, error } = await askClaude(env, content, EXTRACTION_SCHEMA, 12000);
+  if (error) return Response.json({ error }, { status: 502 });
   const parsed = JSON.parse(text) as { animals?: Array<Record<string, unknown>> };
   const sourceFiles = files.map((file) => file.name);
   const animals: AnimalRecord[] = (parsed.animals || []).map((item, index) => {
@@ -148,6 +180,22 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/api/health") return Response.json({ ok: true, service: "livestock-insurance-ocr" });
+    if (url.pathname === "/api/batches" || url.pathname.startsWith("/api/batches/")) {
+      try {
+        return await batches(request, env, url.pathname.slice("/api/batches".length));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Unexpected storage error.";
+        return Response.json({ error: message }, { status: 500 });
+      }
+    }
+    if (url.pathname === "/api/orientation" && request.method === "POST") {
+      try {
+        return await orientation(request, env);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Unexpected direction check error.";
+        return Response.json({ error: message }, { status: 500 });
+      }
+    }
     if (url.pathname === "/api/extract" && request.method === "POST") {
       try {
         return await extract(request, env);

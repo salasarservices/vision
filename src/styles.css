@@ -50,6 +50,8 @@ main { flex: 1; min-height: 0; padding: 12px; overflow: auto; }
 .file-list { max-height: 40vh; overflow: auto; padding: 10px 16px; }
 .file-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
 .file-row:last-child { border: 0; }
+.file-row img { width: 56px; height: 56px; object-fit: contain; }
+.file-row span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .wide { width: 100%; padding: 9px; }
 .progress { display: grid; justify-items: center; gap: 14px; padding: 40px 28px; text-align: center; }
 .progress strong { color: var(--ink); font-size: 17px; }
@@ -72,6 +74,18 @@ main { flex: 1; min-height: 0; padding: 12px; overflow: auto; }
 .hint { color: #8a5300; font-size: 12px; font-weight: 600; }
 .empty { padding: 40px; text-align: center; }
 
+.review-wrap { display: flex; flex-direction: column; gap: 10px; height: 100%; }
+.review-wrap .review { flex: 1; min-height: 0; height: auto; }
+.batch-bar { display: flex; flex: none; align-items: center; gap: 12px; padding: 8px 14px; }
+.batch-bar .score { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: 0 0 0 auto; text-align: right; }
+.batch-bar .score b { color: var(--blue); font-size: 16px; }
+.batch-bar .failed { color: #a52a2a; font-weight: 600; }
+.field-label .mark { float: right; padding: 0 2px; border: 0; background: none; color: #5b6472; font-size: 11px; font-weight: 400; text-decoration: underline; }
+.field-label .mark:hover { background: none; color: var(--blue); }
+.saved { display: grid; gap: 12px; max-width: 760px; margin: 24px auto; }
+.saved-day { padding: 10px 16px; }
+.saved-row { display: flex; gap: 8px; padding: 4px 0; }
+.saved-open { display: grid; flex: 1; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: left; font-weight: 400; }
 .review { display: grid; grid-template-columns: clamp(260px, 17vw, 330px) minmax(0, 1fr) clamp(410px, 31vw, 610px); grid-template-rows: minmax(0, 1fr); gap: 12px; height: 100%; }
 .column { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .scroll { flex: 1; min-height: 0; overflow: auto; }
